@@ -1,6 +1,11 @@
 """
 mutations.py - Rule-based password mutation engine
 Generates candidate passwords from a base word using common real-world rules.
+
+Memory note: deduplication is per-word only (not global) to avoid OOM
+on large wordlists. The caller is responsible for global dedup if needed,
+but in practice per-word dedup is sufficient since mutations of different
+base words rarely collide in ways that matter for cracking.
 """
 
 import itertools
@@ -34,10 +39,6 @@ COMMON_SUFFIXES = [
 
 COMMON_PREFIXES = [
     "1", "!", "The", "the",
-]
-
-KEYBOARD_WALKS = [
-    "qwerty", "qwert", "asdf", "zxcv", "1q2w3e",
 ]
 
 
@@ -86,18 +87,16 @@ def _leet_substitutions(word: str, max_combos: int = 8) -> list:
     """
     results = []
     chars   = list(word.lower())
-    # Find positions that can be substituted
     positions = [(i, LEET_MAP[c]) for i, c in enumerate(chars) if c in LEET_MAP]
 
     if not positions:
         return results
 
-    # Generate combinations — cap to avoid blowup
     for r in range(1, min(len(positions) + 1, 4)):
         for combo in itertools.combinations(positions, r):
             variant = list(chars)
             for pos, replacements in combo:
-                variant[pos] = replacements[0]  # use first leet replacement
+                variant[pos] = replacements[0]
             candidate = "".join(variant)
             if candidate not in results and candidate != word:
                 results.append(candidate)
@@ -142,82 +141,82 @@ def _double_capitalise(word: str) -> list:
 # Rule sets
 # ─────────────────────────────────────────────
 
-# Rules are (name, function, enabled_by_default)
 ALL_RULES = [
-    ("capitalise",      _capitalise_first,   True),
-    ("uppercase",       _all_caps,           True),
-    ("lowercase",       _all_lower,          True),
-    ("toggle_case",     _toggle_case,        True),
-    ("reverse",         _reverse,            True),
-    ("duplicate",       _duplicate,          True),
-    ("suffix",          _append_suffixes,    True),
-    ("prefix",          _prepend_prefixes,   True),
-    ("leet",            _leet_substitutions, True),
-    ("year",            _year_append,        True),
-    ("numbers",         _number_append,      False),  # off by default — too large
-    ("special_wrap",    _special_wrap,       True),
-    ("title_case",      _double_capitalise,  True),
+    ("capitalise",   _capitalise_first,   True),
+    ("uppercase",    _all_caps,           True),
+    ("lowercase",    _all_lower,          True),
+    ("toggle_case",  _toggle_case,        True),
+    ("reverse",      _reverse,            True),
+    ("duplicate",    _duplicate,          True),
+    ("suffix",       _append_suffixes,    True),
+    ("prefix",       _prepend_prefixes,   True),
+    ("leet",         _leet_substitutions, True),
+    ("year",         _year_append,        True),
+    ("numbers",      _number_append,      False),
+    ("special_wrap", _special_wrap,       True),
+    ("title_case",   _double_capitalise,  True),
 ]
 
 DEFAULT_RULES = [name for name, _, default in ALL_RULES if default]
 
 
 # ─────────────────────────────────────────────
-# Generator
+# Engine
 # ─────────────────────────────────────────────
 
 class MutationEngine:
     """
-    Applies rule-based mutations to a wordlist, yielding candidate passwords.
-    Designed as a generator to avoid loading all mutations into memory.
+    Applies rule-based mutations to words, yielding candidate passwords.
+
+    Memory model: deduplication is PER-WORD only. The global `seen` set
+    was removed — it caused multi-GB memory usage on large wordlists because
+    it accumulated every candidate ever generated. Per-word dedup is sufficient
+    for cracking: the cost of retrying a small number of cross-word collisions
+    is negligible compared to the memory saved.
     """
 
     def __init__(self, rules: list = None):
-        self.rules = rules or DEFAULT_RULES
+        self.rules    = rules or DEFAULT_RULES
         self._rule_fns = {name: fn for name, fn, _ in ALL_RULES}
 
     def mutate(self, word: str) -> list:
-        """Apply all enabled rules to a single word, return unique candidates."""
-        candidates = set()
-        candidates.add(word)  # always include original
+        """
+        Apply all enabled rules to a single word.
+        Returns deduplicated list of candidates (per-word dedup only).
+        """
+        seen       = set()
+        candidates = []
+
+        # Always include original
+        seen.add(word)
+        candidates.append(word)
 
         for rule_name in self.rules:
             fn = self._rule_fns.get(rule_name)
-            if fn:
-                try:
-                    for candidate in fn(word):
-                        if candidate and len(candidate) >= 1:
-                            candidates.add(candidate)
-                except Exception:
-                    pass
+            if not fn:
+                continue
+            try:
+                for candidate in fn(word):
+                    if candidate and candidate not in seen:
+                        seen.add(candidate)
+                        candidates.append(candidate)
+            except Exception:
+                pass
 
-        return list(candidates)
+        return candidates
 
-    def generate(self, wordlist_iter) -> "generator":
+    def generate(self, wordlist_iter):
         """
-        Generator that yields (word, is_mutation, base_word) tuples.
-        wordlist_iter: iterable of base words (e.g. open file handle).
+        Generator that yields (candidate, is_mutation, base_word) tuples.
+        No global dedup — see class docstring.
         """
-        seen = set()
         for base_word in wordlist_iter:
             base_word = base_word.strip()
             if not base_word or base_word.startswith("#"):
                 continue
-
-            # Yield the original word first
-            if base_word not in seen:
-                seen.add(base_word)
-                yield (base_word, False, base_word)
-
-            # Yield mutations
-            for candidate in self.mutate(base_word):
-                if candidate not in seen:
-                    seen.add(candidate)
-                    yield (candidate, True, base_word)
-
-    def list_rules(self) -> list:
-        return self.rules
+            for i, candidate in enumerate(self.mutate(base_word)):
+                yield (candidate, i > 0, base_word)
 
     @staticmethod
     def available_rules() -> list:
-        return [(name, fn.__doc__ or "") for name, fn, _ in ALL_RULES]
+        return [(name, fn.__doc__ or "", default) for name, fn, default in ALL_RULES]
